@@ -458,6 +458,7 @@ class NunchakuQwenImageTransformer2DModel(QwenImageTransformer2DModel, NunchakuM
         timestep: torch.LongTensor = None,
         img_shapes: Optional[List[Tuple[int, int, int]]] = None,
         txt_seq_lens: Optional[List[int]] = None,
+        max_txt_seq_len: Optional[int] = None,
         guidance: torch.Tensor = None,
         attention_kwargs: Optional[Dict[str, Any]] = None,
         controlnet_block_samples=None,
@@ -514,6 +515,11 @@ class NunchakuQwenImageTransformer2DModel(QwenImageTransformer2DModel, NunchakuM
             else self.time_text_embed(timestep, guidance, hidden_states)
         )
 
+        # Handle both old txt_seq_lens and new max_txt_seq_len API (diffusers 0.37+)
+        if txt_seq_lens is None and max_txt_seq_len is not None:
+            txt_seq_lens = [max_txt_seq_len] if isinstance(max_txt_seq_len, int) else [max_txt_seq_len.item()]
+        if txt_seq_lens is None and encoder_hidden_states is not None:
+            txt_seq_lens = [encoder_hidden_states.shape[1]]
         image_rotary_emb = self.pos_embed(img_shapes, txt_seq_lens, device=hidden_states.device)
 
         compute_stream = torch.cuda.current_stream()
