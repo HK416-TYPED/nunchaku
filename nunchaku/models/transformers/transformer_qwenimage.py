@@ -11,6 +11,7 @@ from warnings import warn
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from diffusers.models.attention_processor import Attention
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.transformers.transformer_qwenimage import (
@@ -179,6 +180,7 @@ class NunchakuQwenImageTransformerBlock(QwenImageTransformerBlock):
         self.dim = other.dim
         self.img_mod = other.img_mod
         self.img_mod[1] = AWQW4A16Linear.from_linear(other.img_mod[1], **kwargs)
+        self.img_mod[1].manual_lora = True
         self.img_norm1 = other.img_norm1
         self.attn = NunchakuQwenAttention(other.attn, **kwargs)
         self.img_norm2 = other.img_norm2
@@ -187,6 +189,7 @@ class NunchakuQwenImageTransformerBlock(QwenImageTransformerBlock):
         # Text processing modules
         self.txt_mod = other.txt_mod
         self.txt_mod[1] = AWQW4A16Linear.from_linear(other.txt_mod[1], **kwargs)
+        self.txt_mod[1].manual_lora = True
         self.txt_norm1 = other.txt_norm1
         # Text doesn't need separate attention - it's handled by img_attn joint computation
         self.txt_norm2 = other.txt_norm2
@@ -214,6 +217,15 @@ class NunchakuQwenImageTransformerBlock(QwenImageTransformerBlock):
         if self.scale_shift != 0:
             scale.add_(self.scale_shift)
         return x * scale.unsqueeze(1) + shift.unsqueeze(1), gate.unsqueeze(1)
+
+    def _compute_mod_params(self, mod: torch.nn.ModuleList, temb: torch.Tensor) -> torch.Tensor:
+        mod_input = mod[0](temb)
+        mod_linear = mod[1]
+        mod_params = mod_linear(mod_input)
+        if mod_linear.lora_rank > 0 and mod_linear.manual_lora:
+            lora_act = F.linear(mod_input, mod_linear.lora_down)
+            mod_params = mod_params + F.linear(lora_act, mod_linear.lora_up)
+        return mod_params
 
     def forward(
         self,
@@ -248,8 +260,8 @@ class NunchakuQwenImageTransformerBlock(QwenImageTransformerBlock):
             Updated encoder_hidden_states and hidden_states.
         """
         # Get modulation parameters for both streams
-        img_mod_params = self.img_mod(temb)  # [B, 6*dim]
-        txt_mod_params = self.txt_mod(temb)  # [B, 6*dim]
+        img_mod_params = self._compute_mod_params(self.img_mod, temb)  # [B, 6*dim]
+        txt_mod_params = self._compute_mod_params(self.txt_mod, temb)  # [B, 6*dim]
 
         # nunchaku's mod_params is [B, 6*dim] instead of [B, dim*6]
         img_mod_params = (
@@ -378,6 +390,8 @@ class NunchakuQwenImageTransformer2DModel(QwenImageTransformer2DModel, NunchakuM
             If the checkpoint is not a safetensors file.
         """
         device = kwargs.get("device", "cpu")
+        if isinstance(device, str):
+            device = torch.device(device)
         offload = kwargs.get("offload", False)
 
         torch_dtype = kwargs.get("torch_dtype", torch.bfloat16)
@@ -394,7 +408,12 @@ class NunchakuQwenImageTransformer2DModel(QwenImageTransformer2DModel, NunchakuM
         rank = quantization_config.get("rank", 32)
         transformer = transformer.to(torch_dtype)
 
-        precision = get_precision()
+        requested_precision = kwargs.get("precision", "auto")
+        checkpoint_precision = quantization_config.get("precision", None)
+        if requested_precision == "auto" and checkpoint_precision in {"int4", "fp4", "nvfp4"}:
+            precision = checkpoint_precision
+        else:
+            precision = get_precision(requested_precision, device, pretrained_model_name_or_path)
         if precision == "fp4":
             precision = "nvfp4"
         transformer._patch_model(precision=precision, rank=rank)

@@ -110,8 +110,9 @@ def merge_safetensors(
     state_dict.update(transformer_block_sd)
 
     rank = next((v.shape[1] for k, v in transformer_block_sd.items() if ".lora_down" in k), 32)
+    if "QwenImage" in model_class or "ZImage" in model_class:
+        rank = next((v.shape[1] for k, v in transformer_block_sd.items() if ".proj_down" in k), rank)
     if "ZImage" in model_class:
-        rank = next((v.shape[1] for k, v in transformer_block_sd.items() if ".proj_down" in k), 32)
         skip_refiners = not any(("refiner" in k and "attention.to_qkv" in k) for k in transformer_block_sd.keys())
 
     precision = "int4"

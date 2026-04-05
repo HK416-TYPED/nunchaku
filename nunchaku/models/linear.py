@@ -4,6 +4,7 @@ Quantized linear layers for Nunchaku.
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from ..ops.gemm import svdq_gemm_w4a4_cuda
 from ..ops.gemv import awq_gemv_w4a16_cuda
@@ -274,6 +275,38 @@ class SVDQW4A4Linear(nn.Module):
             f"rank={self.rank}, precision={self.precision}, act_unsigned={self.act_unsigned})"
         )
 
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata,
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ):
+        proj_down_key = f"{prefix}proj_down"
+        proj_up_key = f"{prefix}proj_up"
+        proj_down = state_dict.get(proj_down_key)
+        proj_up = state_dict.get(proj_up_key)
+
+        if proj_down is not None and proj_down.shape != self.proj_down.shape:
+            self.proj_down = nn.Parameter(
+                torch.empty(proj_down.shape, dtype=self.proj_down.dtype, device=self.proj_down.device),
+                requires_grad=self.proj_down.requires_grad,
+            )
+        if proj_up is not None and proj_up.shape != self.proj_up.shape:
+            self.proj_up = nn.Parameter(
+                torch.empty(proj_up.shape, dtype=self.proj_up.dtype, device=self.proj_up.device),
+                requires_grad=self.proj_up.requires_grad,
+            )
+        if proj_down is not None:
+            self.rank = proj_down.shape[1]
+
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
 
 class AWQW4A16Linear(nn.Module):
     """
@@ -341,6 +374,16 @@ class AWQW4A16Linear(nn.Module):
             torch.empty(in_features // self.group_size, out_features, dtype=torch_dtype, device=device),
             requires_grad=False,
         )
+        self.lora_rank = 0
+        self.lora_down = nn.Parameter(
+            torch.empty(0, in_features, dtype=torch_dtype, device=device),
+            requires_grad=False,
+        )
+        self.lora_up = nn.Parameter(
+            torch.empty(out_features, 0, dtype=torch_dtype, device=device),
+            requires_grad=False,
+        )
+        self.manual_lora = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -360,19 +403,25 @@ class AWQW4A16Linear(nn.Module):
         -----
         N: batch size
         """
+        original_shape = x.shape
+        x_2d = x.reshape(-1, original_shape[-1])
         output = awq_gemv_w4a16_cuda(
-            in_feats=x,
+            in_feats=x_2d,
             kernel=self.qweight,
             scaling_factors=self.wscales,
             zeros=self.wzeros,
-            m=x.shape[0],
+            m=x_2d.shape[0],
             n=self.out_features,
             k=self.in_features,
             group_size=self.group_size,
         )
         if self.bias is not None:
-            view_shape = [1] * (output.ndim - 1) + [-1]
-            output.add_(self.bias.view(view_shape))
+            output.add_(self.bias.view(1, -1))
+        if self.lora_rank > 0 and not self.manual_lora:
+            lora_act = F.linear(x_2d, self.lora_down)
+            output.add_(F.linear(lora_act, self.lora_up))
+        if len(original_shape) > 2:
+            output = output.reshape(*original_shape[:-1], self.out_features)
         return output
 
     @classmethod
@@ -412,4 +461,44 @@ class AWQW4A16Linear(nn.Module):
         )
 
     def __repr__(self):
-        return f"AWQW4A16Linear(in_features={self.in_features}, out_features={self.out_features}, group_size={self.group_size})"
+        return (
+            "AWQW4A16Linear("
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"group_size={self.group_size}, lora_rank={self.lora_rank})"
+        )
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata,
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ):
+        lora_down_key = f"{prefix}lora_down"
+        lora_up_key = f"{prefix}lora_up"
+        lora_down = state_dict.get(lora_down_key)
+        lora_up = state_dict.get(lora_up_key)
+
+        if lora_down is not None and lora_down.shape != self.lora_down.shape:
+            self.lora_down = nn.Parameter(
+                torch.empty(lora_down.shape, dtype=self.lora_down.dtype, device=self.lora_down.device),
+                requires_grad=False,
+            )
+        if lora_up is not None and lora_up.shape != self.lora_up.shape:
+            self.lora_up = nn.Parameter(
+                torch.empty(lora_up.shape, dtype=self.lora_up.dtype, device=self.lora_up.device),
+                requires_grad=False,
+            )
+        if lora_down is not None:
+            self.lora_rank = lora_down.shape[0]
+        elif lora_up is not None:
+            self.lora_rank = lora_up.shape[1]
+        else:
+            self.lora_rank = 0
+
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
